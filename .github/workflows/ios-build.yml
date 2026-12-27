@@ -45,7 +45,7 @@ jobs:
             cd /work/workspace/iPadn-iOS
             # The iDroid guest misreports the host CPU to CMake/sysctl, so
             # Unicorn's int128 detection fails; state it explicitly.
-            sed -i '' 's/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET"/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET -DCONFIG_INT128=1" -DCMAKE_SYSTEM_PROCESSOR=arm64/' scripts/build_mac_pkg_bridge.sh
+            sed -i '' 's/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET"/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET -DCONFIG_INT128=1 -DCONFIG_POSIX=1 -DCONFIG_DARWIN=1 -DCONFIG_BSD=1" -DCMAKE_SYSTEM_PROCESSOR=arm64/' scripts/build_mac_pkg_bridge.sh
             grep CMAKE_C_FLAGS scripts/build_mac_pkg_bridge.sh
             mkdir -p build
             IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 \

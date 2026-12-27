@@ -53,7 +53,13 @@ jobs:
             grep -E 'CMAKE_C_FLAGS|CMAKE_SYSTEM_NAME' scripts/build_mac_pkg_bridge.sh
             mkdir -p build
             IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 \
-              bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log
+              bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log || {
+                echo '--- unicorn config.log ---'
+                tail -n 80 build/macpkg-work/unicorn-build/config.log || true
+                echo '--- unicorn build dir ---'
+                ls -la build/macpkg-work/unicorn-build/ || true
+                exit 1
+              }
             cp build/iPadn-unsigned.ipa build/iPadn-2.3.5-unsigned.ipa
             shasum -a 256 build/iPadn-2.3.5-unsigned.ipa | tee build/iPadn-2.3.5-unsigned.ipa.sha256
 

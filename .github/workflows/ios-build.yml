@@ -51,6 +51,27 @@ jobs:
             sed -i '' 's/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET"/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET -DCONFIG_INT128=1 -DCONFIG_POSIX=1 -DCONFIG_DARWIN=1 -DCONFIG_BSD=1" -DCMAKE_SYSTEM_PROCESSOR=arm64/' scripts/build_mac_pkg_bridge.sh
             sed -i '' 's/-DCMAKE_SYSTEM_NAME=iOS/-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_C_COMPILER="$CC"/' scripts/build_mac_pkg_bridge.sh
             grep -E 'CMAKE_C_FLAGS|CMAKE_SYSTEM_NAME' scripts/build_mac_pkg_bridge.sh
+            python3 - <<'PYEOF'
+            import pathlib
+            script = pathlib.Path('scripts/build_mac_pkg_bridge.sh')
+            text = script.read_text()
+            marker = 'test "$(git -C unicorn rev-parse HEAD)" = "$TCI_COMMIT"'
+            patch = marker + """
+            python3 - <<'EOF'
+            import pathlib, re
+            cm = pathlib.Path('unicorn/CMakeLists.txt')
+            t = cm.read_text()
+            host = '#define CONFIG_POSIX 1\\n#define CONFIG_DARWIN 1\\n#define CONFIG_BSD 1\\n#define QEMU_VERSION "5.0.1"\\n#define QEMU_VERSION_MAJOR 5\\n#define QEMU_VERSION_MINOR 0\\n#define QEMU_VERSION_MICRO 1\\n#define CONFIG_TCG 1\\n#define CONFIG_TCG_INTERPRETER 1\\n#define CONFIG_MADVISE 1\\n#define CONFIG_POSIX_MADVISE 1\\n#define CONFIG_POSIX_MEMALIGN 1\\n#define CONFIG_PRAGMA_DIAGNOSTIC_AVAILABLE 1\\n#define CONFIG_HAS_ENVIRON 1\\n#define CONFIG_INT128 1\\n#define CONFIG_ATTRIBUTE_ALIAS 1\\n#define CONFIG_STATIC_ASSERT 1\\n#define CONFIG_THREAD_SETNAME_BYTHREAD 1\\n#define CONFIG_PTHREAD_SETNAME_NP_W_TID 1\\n#define HOST_DSOSUF ".dylib"\\n'
+            target = '#define TARGET_X86_64 1\\n#define TARGET_NAME "x86_64"\\n#define TARGET_I386 1\\n#define TARGET_SYSTBL_ABI common,64\\n#define CONFIG_SOFTMMU 1\\n#define TARGET_SUPPORTS_MTTCG 1\\n'
+            repl = 'file(WRITE ${CMAKE_BINARY_DIR}/config-host.h "' + host + '")\\n    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/x86_64-softmmu)\\n    file(WRITE ${CMAKE_BINARY_DIR}/x86_64-softmmu/config-target.h "' + target + '")\\n'
+            t2 = re.sub(r'execute_process\(COMMAND sh \$\{CMAKE_CURRENT_SOURCE_DIR\}/qemu/configure.*?if\(UNICORN_HAS_ARM\)', repl + '    if(UNICORN_HAS_ARM)', t, flags=re.S)
+            assert t2 != t
+            cm.write_text(t2)
+            EOF
+            """
+            assert marker in text
+            script.write_text(text.replace(marker, patch, 1))
+            PYEOF
             mkdir -p build
             IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 \
               bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log || {

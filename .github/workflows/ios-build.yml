@@ -36,8 +36,11 @@ jobs:
             tar -xzf go.tar.gz
             curl -fsSL -o cmake.tar.gz https://github.com/Kitware/CMake/releases/download/v4.1.2/cmake-4.1.2-macos-universal.tar.gz
             tar -xzf cmake.tar.gz
+            curl -fsSL -o python.pkg https://www.python.org/ftp/python/3.13.7/python-3.13.7-macos11.pkg
+            installer -pkg python.pkg -target /
             curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-            export PATH="/tmp/tools/go/bin:/tmp/tools/cmake-4.1.2-macos-universal/CMake.app/Contents/bin:$HOME/.cargo/bin:$(xcode-select -p)/usr/bin:$PATH"
+            export PATH="/Library/Frameworks/Python.framework/Versions/3.13/bin:/tmp/tools/go/bin:/tmp/tools/cmake-4.1.2-macos-universal/CMake.app/Contents/bin:$HOME/.cargo/bin:$(xcode-select -p)/usr/bin:$PATH"
+            python3 --version
             go version
             cmake --version
             cargo --version

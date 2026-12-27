@@ -135,6 +135,19 @@ public enum TFLogin {
         private var lastSummary: String?
         private var confirmed2FA = false
         private var retriedPost2FA503 = false
+        private var challengeSeen = false
+
+        func markChallengeSeen() {
+            lock.lock()
+            challengeSeen = true
+            lock.unlock()
+        }
+
+        func hasSeenChallenge() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return challengeSeen
+        }
 
         func record(_ summary: String) {
             lock.lock()
@@ -186,17 +199,22 @@ public enum TFLogin {
         // provisioning lookup answer 404 with an empty body, which reads exactly like a
         // blocked network. Same order and headers as the working probe.
         let diagnostics = AuthDiagnosticBox()
-        let mac = try makeMacDevice(root: root, diagnostics: diagnostics, onChallenge: onChallenge, log: log)
+        let wrappedOnChallenge: (@Sendable (VerificationChannel) -> Void)? = onChallenge.map { onChallenge in
+            { @Sendable channel in
+                diagnostics.markChallengeSeen()
+                onChallenge(channel)
+            }
+        }
+        let mac = try makeMacDevice(root: root, diagnostics: diagnostics, onChallenge: wrappedOnChallenge, log: log)
         try await mac.provision()
         let macHeaders = try await mac.headers()
         let userAgent = TFConstants.storeUserAgent
         let rinfo = macHeaders["X-Apple-I-MD-RINFO"] ?? "?"
         log("sign-in: mac identity ready, rinfo " + rinfo + ", user agent pinned to the Store line")
 
-        let iphone = try await makeIPhoneDevice(root: root, userAgent: userAgent,
-                                                diagnostics: diagnostics, onChallenge: onChallenge, log: log)
         let selectPhoneCallback: (@Sendable ([TrustedPhoneNumber]) async throws -> Int64)? = phoneRelay.map { phoneRelay in
             { @Sendable phones in
+                diagnostics.markChallengeSeen()
                 let choices = phones.map { TrustedPhone(id: $0.id, displayNumber: $0.displayNumber) }
                 if choices.count == 1, let only = choices.first {
                     log("sign-in: single trusted SMS number, auto-selecting")
@@ -212,19 +230,57 @@ public enum TFLogin {
             }
         }
         let verification = Verification(selectPhone: selectPhoneCallback,
-                                        code: { try await relay.request() })
+                                        code: {
+                                            diagnostics.markChallengeSeen()
+                                            return try await relay.request()
+                                        })
         log("sign-in: GSA login (two-factor may be required)")
+        // Since 2026-12-22 Apple refuses some generated device identities at
+        // GrandSlam `o=init` with -29004 ("possible environment mismatch"),
+        // before the password is checked. The same account signs in fine
+        // once a fresh identity (new localUserUid, i.e. a new device-state
+        // directory) is provisioned, so retry the init with a fresh iPhone
+        // identity a few times. Never retry once a 2FA challenge was shown:
+        // by then the password/code may already have been consumed.
         let account: AccountSession
-        do {
-            account = try await iphone.login(email: email, password: password, verification: verification)
-        } catch {
-            if case TFError.cancelled = error { throw error }
-            if error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw error }
-            if let detail = diagnostics.snapshot(), !detail.isEmpty {
-                let base = shortDescription(error)
-                throw TFError.malformed("\(base) [\(detail)]")
+        var identityAttempt = 1
+        let maxIdentityAttempts = 12
+        while true {
+            do {
+                let iphone = try await makeIPhoneDevice(root: root, userAgent: userAgent,
+                                                        freshIdentity: identityAttempt > 1,
+                                                        diagnostics: diagnostics, onChallenge: wrappedOnChallenge, log: log)
+                account = try await iphone.login(email: email, password: password, verification: verification)
+                break
+            } catch {
+                if case TFError.cancelled = error { throw error }
+                if error is CancellationError || (error as NSError).code == NSURLErrorCancelled { throw error }
+                let text = shortDescription(error)
+                let isEnvironmentMismatch = text.contains("-29004")
+                    || text.localizedCaseInsensitiveContains("environment mismatch")
+                // Provisioning a fresh identity can also die on a transient
+                // network drop (e.g. -1005) before any challenge; that must
+                // not abort the whole sign-in either.
+                let nsError = error as NSError
+                let isTransientNetwork = nsError.domain == NSURLErrorDomain
+                    && [NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut,
+                        NSURLErrorCannotConnectToHost, NSURLErrorNotConnectedToInternet].contains(nsError.code)
+                if (isEnvironmentMismatch || isTransientNetwork), !diagnostics.hasSeenChallenge(),
+                   identityAttempt < maxIdentityAttempts {
+                    identityAttempt += 1
+                    log("sign-in: " + (isEnvironmentMismatch
+                        ? "GrandSlam refused this device identity (-29004)"
+                        : "transient network error (" + String(nsError.code) + ")")
+                        + ", provisioning a fresh identity (attempt "
+                        + String(identityAttempt) + "/" + String(maxIdentityAttempts) + ")")
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                if let detail = diagnostics.snapshot(), !detail.isEmpty {
+                    throw TFError.malformed("\(text) [\(detail)]")
+                }
+                throw error
             }
-            throw error
         }
         log("sign-in: account session established, id length " + String(account.accountID.count))
         guard let accountDsid = dsid(from: account) else {
@@ -236,8 +292,8 @@ public enum TFLogin {
         // account owns, so a foreign snapshot must be gone first.
         AccountScope.activate(dsid: accountDsid, log: log)
 
-        log("sign-in: import account into the mac identity")
-        try await mac.importAccount(account)
+        // AppleAuth v0.1.5 has no separate importAccount step;
+        // loginStoreWithPET takes the account session directly.
 
         // The store exchange is called as instructed; its parse of the new
         // `/auth/v1/native/fast` response may throw, and the Set-Cookie headers have
@@ -363,6 +419,7 @@ public enum TFLogin {
     /// user agent comes from the mac identity: a self-chosen pair is what turned the
     /// provisioning lookup into a bare 404.
     private static func makeIPhoneDevice(root: URL, userAgent: String?,
+                                         freshIdentity: Bool = false,
                                          diagnostics: AuthDiagnosticBox,
                                          onChallenge: (@Sendable (VerificationChannel) -> Void)?,
                                          log: @escaping @Sendable (String) -> Void) async throws -> Device {
@@ -378,6 +435,25 @@ public enum TFLogin {
                               headers: ["X-Apple-Locale": "en_US",
                                         "Accept-Language": "en-US",
                                         "X-Apple-I-TimeZone": "UTC"])
+        }
+        if freshIdentity {
+            // A brand-new device-state directory means a new localUserUid,
+            // which is what gets a -29004-refused identity accepted again.
+            // Re-provisioning the same directory keeps the old uid and the
+            // refusal. Old fresh slots are pruned so retries don't pile up.
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+                for name in names where name.hasPrefix("iphone-fresh-") {
+                    try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+                }
+            }
+            let directory = root.appendingPathComponent(
+                "iphone-fresh-" + UUID().uuidString, isDirectory: true)
+            let device = try createDevice(in: directory)
+            try await device.provision()
+            let headers = try await device.headers()
+            log("sign-in: fresh iphone identity ready, rinfo "
+                + (headers["X-Apple-I-MD-RINFO"] ?? "?"))
+            return device
         }
         for index in 1...4 {
             let directory = root.appendingPathComponent("iphone-" + String(index), isDirectory: true)

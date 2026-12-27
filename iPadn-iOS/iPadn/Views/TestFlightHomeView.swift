@@ -256,6 +256,7 @@ struct TestFlightHomeView: View {
             }
         }
         .task {
+            model.appleService = apple
             model.bootstrapIfNeeded(using: accountStore)
         }
         .compatibleOnChange(of: apple.activeID) { newActiveID in
@@ -944,6 +945,9 @@ struct TFActiveDownloadItem: Identifiable, Equatable {
 @MainActor
 final class TFHomeModel: ObservableObject {
     static let shared = TFHomeModel()
+    /// Set by the view; enables the native store-auth TestFlight sign-in
+    /// that bypasses GrandSlam (-29004). Falls back to TFLogin when absent.
+    var appleService: AppleService?
 
     enum Phase { case idle, working }
 
@@ -1566,19 +1570,50 @@ final class TFHomeModel: ObservableObject {
             }
             guard stillActive else { return }
             do {
-                let context = try await TFLogin.signIn(
-                    email: email,
-                    password: password,
-                    relay: relay,
-                    phoneRelay: phoneRelay,
-                    onChallenge: { [weak self] channel in
-                        Task { @MainActor in
-                            guard let self, self.accountEpoch == epoch else { return }
-                            self.verificationChannel = channel
-                        }
-                    },
-                    log: append
-                )
+                // Native store auth first (IPA-Decrypt approach): it never
+                // touches GrandSlam, so -29004 cannot refuse it. The GSA
+                // path remains as a fallback.
+                let context: TFContext
+                if let appleService = await MainActor.run(body: { self?.appleService }) {
+                    do {
+                        context = try await appleService.testFlightNativeContext(
+                            email: email, password: password,
+                            codeProvider: { try await relay.request() },
+                            log: append)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        append("sign-in: native store auth failed ("
+                            + String(describing: error) + "), falling back to GrandSlam")
+                        context = try await TFLogin.signIn(
+                            email: email,
+                            password: password,
+                            relay: relay,
+                            phoneRelay: phoneRelay,
+                            onChallenge: { [weak self] channel in
+                                Task { @MainActor in
+                                    guard let self, self.accountEpoch == epoch else { return }
+                                    self.verificationChannel = channel
+                                }
+                            },
+                            log: append
+                        )
+                    }
+                } else {
+                    context = try await TFLogin.signIn(
+                        email: email,
+                        password: password,
+                        relay: relay,
+                        phoneRelay: phoneRelay,
+                        onChallenge: { [weak self] channel in
+                            Task { @MainActor in
+                                guard let self, self.accountEpoch == epoch else { return }
+                                self.verificationChannel = channel
+                            }
+                        },
+                        log: append
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self, self.accountEpoch == epoch else { return }

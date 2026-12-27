@@ -1,5 +1,8 @@
 import Foundation
 import Combine
+#if canImport(TestFlightKit)
+import TestFlightKit
+#endif
 
 @MainActor
 final class AppleService: ObservableObject {
@@ -226,6 +229,157 @@ final class AppleService: ObservableObject {
         LocalResources.defaults.set(activeID, forKey: LocalResources.activeAccount)
         signer.clearCache()
     }
+
+    #if canImport(TestFlightKit)
+    /// TestFlight sign-in via Store native auth, following IPA-Decrypt's
+    /// protocol profile exactly: authenticate at auth.itunes.apple.com as
+    /// com.apple.TestFlight on a coherent Mac profile with SAP/AMD signing,
+    /// then hand the root store cookies + the same AMD-M to
+    /// testflight.apple.com. GrandSlam is never touched, so the -29004
+    /// device-identity refusal cannot hit. (Reusing the main Configurator
+    /// login session instead got 401 at the exchange.)
+    func testFlightNativeContext(email: String, password: String,
+                                 codeProvider: @escaping () async throws -> String,
+                                 log: @escaping @Sendable (String) -> Void) async throws -> TFContext {
+        let model = "Mac16,12"
+        let agent = "MacAppStore/3.0 OasisBuild/692.1 Oasis/4.4.0 (Macintosh; OS X 27.2; 26B123) AppleWebKit/2625.2.8.11.9 AMS/1 (dt:1) TSE/0"
+        let endpoint = URL(string: "https://auth.itunes.apple.com/auth/v1/native")!
+        let deviceID = guid
+        log("sign-in: native store auth as com.apple.TestFlight (bypassing GrandSlam)")
+
+        var code = ""
+        for attempt in 0..<3 {
+            let body = try HTTPClient.encodePlist([
+                "createSession": true, "credentialSource": 2, "guid": deviceID,
+                "isSilentAuthentication": false, "password": password + code,
+                "rmp": "0", "appleId": email,
+                "passwordSettings": ["free": "always", "paid": "always"],
+            ])
+            let signature = try await signer.sign(body, guid: deviceID, useCache: true, cacheSignature: false)
+            let baseHeaders: [String: String] = [
+                "User-Agent": "MacAppStore/3.0 com.apple.TestFlight/4.4.0 (Macintosh; OS X 27.2; 26B123) AppleWebKit/2625.2.8.11.9 AMS/1 (dt:1)",
+                "X-Apple-Client-Application": "com.apple.TestFlight",
+                "X-Apple-Product-Type": model,
+                "Accept-Language": "zh-Hans-SG",
+                "X-Apple-Tz": "28800",
+                "Accept": "*/*",
+                "Content-Type": "application/x-apple-plist",
+                "X-Apple-ActionSignature": signature,
+            ]
+            var usedAMDM = ""
+            let result = try await AppleAuthentication.withStoreProof(
+                endpoint: endpoint,
+                baseHeaders: baseHeaders,
+                loadProof: {
+                    let proof = try await self.signer.storeProofHeaders(guid: deviceID, useCache: true)
+                    if let mid = proof?["X-Apple-AMD-M"], !mid.isEmpty { usedAMDM = mid }
+                    return proof
+                },
+                provisionProof: { challenge in
+                    let proof = try await self.signer.provisionStoreProof(challenge: challenge, guid: deviceID, useCache: true)
+                    if let mid = proof["X-Apple-AMD-M"], !mid.isEmpty { usedAMDM = mid }
+                    return proof
+                },
+                resetProof: { self.signer.resetStoreProof(guid: deviceID) },
+                execute: { headerProvider in
+                    try await AppleAuthentication.authenticate(
+                        endpoint: endpoint, body: body,
+                        makeHeaders: { try await headerProvider(endpoint) },
+                        send: { url, body, headers in
+                            try await HTTPClient.shared.request(
+                                url, method: "POST", body: body, headers: headers,
+                                appleRedirects: true, authentication: true,
+                                refreshHeaders: headerProvider)
+                        },
+                        report: { _ in })
+                })
+            let raw = result.0
+            let response = result.1
+            if let failure = AppleLoginResponse.failure(raw, submittedCode: !code.isEmpty) {
+                if (failure as? AppleLoginError) == .verificationRequired, code.isEmpty {
+                    log("sign-in: native store auth requires a verification code")
+                    code = try await codeProvider()
+                    continue
+                }
+                throw failure
+            }
+            _ = attempt
+            var cookieHeaders: [String: String] = [:]
+            for (key, value) in response.allHeaderFields {
+                cookieHeaders[String(describing: key)] = String(describing: value)
+            }
+            let responseCookies = response.url.map {
+                HTTPCookie.cookies(withResponseHeaderFields: cookieHeaders, for: $0)
+            } ?? []
+            var cookies: [String: String] = [:]
+            for cookie in responseCookies
+            where cookie.domain == ".apple.com" && cookie.path == "/" && !cookie.value.isEmpty {
+                if let expires = cookie.expiresDate, expires <= Date() { continue }
+                cookies[cookie.name] = cookie.value
+            }
+            var dsid = plistString(raw["dsPersonId"])
+            if dsid.isEmpty { dsid = plistString(raw["dsId"]) }
+            if dsid.isEmpty {
+                let info = raw["accountInfo"] as? [String: Any] ?? [:]
+                dsid = plistString(info["dsPersonId"])
+            }
+            if dsid.isEmpty {
+                dsid = response.value(forHTTPHeaderField: "X-Dsid")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
+            if dsid.isEmpty { dsid = cookies["X-Dsid"] ?? "" }
+            guard !dsid.isEmpty, dsid.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  !plistString(raw["passwordToken"]).isEmpty else {
+                throw ToolError.message(AppText.text("Apple 返回的登录凭据不完整，请重新登录"))
+            }
+            try StoreContextBuilder.assertSigned(cookies, dsid: dsid)
+            let storefront = ["X-Set-Apple-Store-Front", "X-Apple-Request-Store-Front", "X-Apple-Store-Front"]
+                .compactMap { response.value(forHTTPHeaderField: $0)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? TFStoreCapture.defaultStoreFront
+            if usedAMDM.isEmpty {
+                let proof = try await signer.storeProofHeaders(guid: deviceID, useCache: true)
+                usedAMDM = proof?["X-Apple-AMD-M"] ?? ""
+            }
+            guard !usedAMDM.isEmpty else {
+                throw ToolError.message(AppText.text("设备验证未完成，请稍后重试"))
+            }
+            log("sign-in: native cookies " + String(cookies.count)
+                + " [" + cookies.keys.sorted().joined(separator: ",") + "]")
+            let hardware20 = TFIdentity.hardware20()
+            var vendor = Array(hardware20.prefix(16))
+            vendor[6] = (vendor[6] & 0x0f) | 0x40
+            vendor[8] = (vendor[8] & 0x3f) | 0x80
+            let vendorID = UUID(uuid: (vendor[0], vendor[1], vendor[2], vendor[3],
+                                       vendor[4], vendor[5], vendor[6], vendor[7],
+                                       vendor[8], vendor[9], vendor[10], vendor[11],
+                                       vendor[12], vendor[13], vendor[14], vendor[15])).uuidString
+            let payload: [String: Any] = [
+                "deviceModel": model,
+                "deviceName": "iPadn",
+                "dsId": try StoreContextBuilder.numericDsid(dsid),
+                "deviceVendorId": vendorID,
+                "storeFrontIdentifier": storefront,
+                "storeCookies": cookies,
+            ]
+            let contextBody = try JSONSerialization.data(withJSONObject: payload, options: [])
+            let headers: [String: String] = [
+                "User-Agent": agent,
+                "X-Apple-Device-Model": model,
+                "X-Apple-TA-Device": model,
+                "X-Apple-TestFlight-iOS": "0",
+                "X-Apple-Rosetta-Available": "0",
+                "X-Apple-Store-Front": storefront,
+                "X-Apple-AMD-M": usedAMDM,
+            ]
+            log("sign-in: native context ready, dsid …" + String(dsid.suffix(4))
+                + " front=" + storefront)
+            return TFContext(body: contextBody, hardware20: hardware20, storefront: storefront,
+                             headers: headers, dsid: dsid, storeCookies: cookies)
+        }
+        throw ToolError.message(AppText.text("Apple 未返回完整登录信息，请重试"))
+    }
+    #endif
     func remove(_ id: String) throws {
         let updated = accounts.filter { $0.id != id }
         try KeychainStore.save(updated)

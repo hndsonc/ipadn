@@ -1027,6 +1027,7 @@ final class TFHomeModel: ObservableObject {
     private var accountEpoch = 0
     private var session: TFSession?
     private var context: TFContext?
+    private var pendingDownload: (app: TFBetaApp, build: TFPlatformBuild?)?
     private var bootstrapped = false
     /// Tracks recent catalog sync per dsid so re-entering or toggling accounts within 5 min is 0ms.
     private var lastSyncedAt: [String: Date] = [:]
@@ -1478,6 +1479,13 @@ final class TFHomeModel: ObservableObject {
         self.loadProducts()
         self.hydrateCachedDetailsAndIcons(for: sorted)
         self.scheduleDetailAndIconFetch(for: sorted, session: session, force: false, log: log)
+        if let pending = pendingDownload {
+            pendingDownload = nil
+            if let fresh = sorted.first(where: { $0.id == pending.app.id }) {
+                rows[fresh.id] = TFRowState()
+                start(fresh, build: pending.build)
+            }
+        }
     }
 
     // MARK: - Sign-In (L1: GSA + 2FA)
@@ -1488,7 +1496,9 @@ final class TFHomeModel: ObservableObject {
         task?.cancel()
         detailTask?.cancel()
         phase = .working
-        pageState = .authenticating(AppText.text("检查网络…"))
+        if pendingDownload == nil {
+            pageState = .authenticating(AppText.text("检查网络…"))
+        }
         needsPhoneSelection = false
         trustedPhones = []
         awaitingPhoneSelection = false
@@ -1622,7 +1632,9 @@ final class TFHomeModel: ObservableObject {
                     self.awaitingCodeInput = false
                     self.needsCode = false
                     self.isSubmittingCode = false
-                    self.pageState = .authenticating(AppText.text("建立 TestFlight 会话…"))
+                    if self.pendingDownload == nil {
+                        self.pageState = .authenticating(AppText.text("建立 TestFlight 会话…"))
+                    }
                 }
                 let session = try await TFAPI.authenticate(context: context, log: append)
                 guard !Task.isCancelled else { return }
@@ -1631,7 +1643,9 @@ final class TFHomeModel: ObservableObject {
                     self.dsidTail = String(session.dsid.suffix(4))
                     self.dsidConflict = TFAccountStore.hasDSIDConflict(storeDsid: storeAccountDsid, petDsid: session.dsid)
                     self.proxyBypassed = TFNet.didBypassProxy
-                    self.pageState = .authenticating(AppText.text("读取测试列表…"))
+                    if self.pendingDownload == nil {
+                        self.pageState = .authenticating(AppText.text("读取测试列表…"))
+                    }
                 }
                 let catalog = try await TFAPI.catalog(session: session, log: append)
                 guard !Task.isCancelled else { return }
@@ -2030,6 +2044,10 @@ final class TFHomeModel: ObservableObject {
         }
 
         let vpnOrProxy = LocalHostRecord.proxyOrVPNActive || probe?.fakeIP != nil
+        if let pending = pendingDownload {
+            pendingDownload = nil
+            rows[pending.app.id] = failed(AppText.text("会话已过期，请重新登录后再下载"))
+        }
         let (message, kind) = Self.classifySignInError(raw, vpnOrProxy: vpnOrProxy)
         pageState = .authFailed(message, kind)
     }
@@ -2298,8 +2316,11 @@ final class TFHomeModel: ObservableObject {
             context = rebuilt
             resolvedContext = rebuilt
         } else {
-            pageState = .sessionExpired
-            rows[app.id] = failed(AppText.text("会话已过期，请重新验证后再下载"))
+            pendingDownload = (app, targetBuild)
+            var busyState = TFRowState()
+            busyState.stage = .resolving
+            rows[app.id] = busyState
+            start(storeAccountDsid: session.dsid)
             return
         }
 

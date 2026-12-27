@@ -43,6 +43,10 @@ jobs:
             cargo --version
             xcodebuild -version
             cd /work/workspace/iPadn-iOS
+            # The iDroid guest misreports the host CPU to CMake/sysctl, so
+            # Unicorn's int128 detection fails; state it explicitly.
+            sed -i '' 's/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET"/-DCMAKE_C_FLAGS="-target arm64-apple-ios$DEPLOYMENT_TARGET -D__SIZEOF_INT128__=16" -DCMAKE_SYSTEM_PROCESSOR=arm64/' scripts/build_mac_pkg_bridge.sh
+            grep CMAKE_C_FLAGS scripts/build_mac_pkg_bridge.sh
             mkdir -p build
             IPADN_REQUIRE_MACPKG=1 IPADN_REQUIRE_NATIVE=1 \
               bash scripts/build_unsigned_ipa.sh 2>&1 | tee build/build.log
